@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>體感拳擊</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#14213d;color:#fff;font-family:system-ui,sans-serif}
+canvas{width:100%;height:100%;display:block}
+video{position:fixed;right:8px;bottom:18px;width:96px;border-radius:8px}
+video.front{transform:scaleX(-1)}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;padding:24px;text-align:center;background:#14213dee}
+button{font-size:18px;padding:14px 24px;border:0;border-radius:10px;background:#ffd23f;color:#14213d;font-weight:700}
+</style></head><body>
+<canvas id="c"></canvas><video id="v" playsinline muted></video>
+<div id="menu"><h1>體感拳擊</h1>
+<p>把裝置立穩，退後到鏡頭能拍到頭、雙手和腰部。<br>偵測到臉與雙手，並擺好抱架 2 秒才會開打。</p>
+<p>左右側閃躲直拳與上勾拳，下潛躲直拳與勾拳。</p>
+<button data-f="environment">用主鏡頭開始</button>
+<button data-f="user">用前鏡頭開始</button>
+<div id="diff" hidden><p>選擇難度</p>
+<button data-s="3">簡單</button> <button data-s="2">普通</button> <button data-s="1">困難</button></div>
+<p id="msg"></p></div>
+<script type="module">
+const $=s=>document.querySelector(s),cv=$('#c'),g=cv.getContext('2d'),video=$('#v'),menu=$('#menu'),msg=$('#msg');
+const NAMES={LS:'左直拳',LH:'左勾拳',LU:'左上勾拳',RS:'右直拳',RH:'右勾拳',RU:'右上勾拳'};
+const DMG={S:5,H:8,U:10},BEATS={L:['LS','LU'],R:['RS','RU'],D:['LS','RS','LH','RH']};
+let model,W,H,U,state='menu',base,samples=[],body,dodge=null,mark={L:{},R:{}},ready={L:0,R:0},mine={},foe,nextAt,hp,foeHp,text='',textAt=0,hurt=0,hitAt=0,lastT=-1,handModel,lastW={},peak={L:0,R:0},peakAt=0,ratio={L:1,R:1},fps=0,prevT=0,prevR={L:1,R:1},armed={L:true,R:true},holdAt=0,stun=2000,offFoe=0; // 對手出拳被閃過時，失衡到這個時間
+
+function resize(){const d=devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);U=Math.min(W,H*.65)}
+addEventListener('resize',resize);resize();
+const ME='#5cc8ff',FOE='#ff6b6b',INFO='#ffd23f'; // 我、對手、系統
+let textColor=INFO;
+const say=(t,c=INFO)=>{text=t;textColor=c;textAt=performance.now()};
+
+async function start(facing){
+  try{
+    msg.textContent='開啟鏡頭中…';
+    video.srcObject?.getTracks().forEach(t=>t.stop());
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:640,height:480}});
+    video.className=facing==='user'?'front':'';
+    await video.play();
+    if(!model){
+      msg.textContent='下載偵測模型中（需要網路）…';
+      const p='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+      const m=await import(p+'/vision_bundle.mjs');
+      const files=await m.FilesetResolver.forVisionTasks(p+'/wasm');
+      handModel=await m.HandLandmarker.createFromOptions(files,{
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+        runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.3,minTrackingConfidence:.3});
+      model=await m.PoseLandmarker.createFromOptions(files,{
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},
+        runningMode:'VIDEO',numPoses:1});
+    }
+    hp=100;foeHp=200;offFoe=0;samples=[];base=body=null;foe=null;mine={};msg.textContent='';state='menu';showDiff(true);
+  }catch(e){msg.textContent='無法啟動：'+e.message+'（請用 https 網址開啟並允許鏡頭）'}
+}
+// 開鏡頭後先選難度，選好才開始校正
+function showDiff(on){$('#diff').hidden=!on;document.querySelectorAll('button[data-f]').forEach(b=>b.hidden=on)}
+document.querySelectorAll('button[data-f]').forEach(b=>b.onclick=()=>start(b.dataset.f));
+document.querySelectorAll('button[data-s]').forEach(b=>b.onclick=()=>{
+  stun=b.dataset.s*1000;ac||=new (window.AudioContext||window.webkitAudioContext)();ac.resume();samples=[];state='calib';menu.style.display='none';showDiff(false)});
+
+const angle=(a,b,c)=>{const u=[a.x-b.x,a.y-b.y,a.z-b.z],v=[c.x-b.x,c.y-b.y,c.z-b.z];
+  return Math.acos((u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/(Math.hypot(...u)*Math.hypot(...v)||1))*180/Math.PI};
+
+// 手部模型量到的左右拳頭外框面積（沒偵測到為 0）
+function fistAreas(now){
+  const a=video.videoWidth/video.videoHeight,area={L:0,R:0};
+  const list=handModel.detectForVideo(video,now).landmarks.map(lm=>{
+    const x=lm.map(q=>(1-q.x)*a),y=lm.map(q=>q.y),l=Math.min(...x),r=Math.max(...x),t=Math.min(...y),b=Math.max(...y);
+    return{x:(l+r)/2,y:(t+b)/2,v:(r-l)*(b-t)}}).sort((u,v)=>u.x-v.x);
+  if(list.length>1){area.L=list[0].v;area.R=list[1].v}
+  else if(list.length){const h=list[0],d=s=>lastW[s]?Math.hypot(h.x-lastW[s].x,h.y-lastW[s].y):Math.abs(h.x-a*(s==='L'?.3:.7));
+    area[d('L')<d('R')?'L':'R']=h.v}
+  return area;
+}
+
+function track(now){
+  if(video.readyState<2||video.currentTime===lastT)return;
+  lastT=video.currentTime;
+  fps=1000/(now-prevT);prevT=now;
+  const area=fistAreas(now),near=s=>ratio[s]>4;
+  if(state==='fight'){
+    // 直拳在姿勢判斷之前處理：拳頭擋住臉時仍能偵測
+    if(now-peakAt>1500)peak={L:0,R:0};
+    for(const s of ['L','R']){
+      prevR[s]=ratio[s];ratio[s]=area[s]/base['h'+s];
+      if(ratio[s]>peak[s]){peak[s]=ratio[s];peakAt=now}
+      if(dodge)armed[s]=false;else if(ratio[s]<3)armed[s]=true; // 閃躲中不出拳，收拳後才重新啟用
+      if(armed[s]&&now>=ready[s]&&ratio[s]>4&&prevR[s]>4){armed[s]=false;mark[s]={};punch(s,'S',now)}
+    }
+    if(!dodge&&(near('L')||near('R'))){holdAt=now+300;dodge=null} // 拳頭超過 4 倍：不判定閃躲
+  }
+  const r=model.detectForVideo(video,now),n=r.landmarks[0],w=r.worldLandmarks[0];
+  if(!n||[11,12].some(i=>n[i].visibility<.5)){body=null;if(state==='calib')samples=[];return}
+  const a=video.videoWidth/video.videoHeight;
+  // 鏡像座標：玩家的左邊＝畫面左邊
+  const P=i=>({x:(1-n[i].x)*a,y:n[i].y});
+  const ls=P(11),rs=P(12),mid={x:(ls.x+rs.x)/2,y:(ls.y+rs.y)/2};
+  const sw=Math.hypot(ls.x-rs.x,ls.y-rs.y);
+  // 手腕要清楚可見且在畫面內（模型會猜測畫面外的手）
+  const inView=i=>n[i].visibility>.65&&n[i].x>.02&&n[i].x<.98&&n[i].y>.02&&n[i].y<.98;
+  body={mid,sw,hands:{L:inView(15)?P(15):null,R:inView(16)?P(16):null}};
+  const guard=(si,ei,wi)=>{const h=P(wi),y=(h.y-P(si).y)/sw;
+    return y>-.9&&y<.45&&Math.abs(h.x-mid.x)/sw<1&&angle(w[si],w[ei],w[wi])<100};
+  if(state==='calib'){
+    // 臉、雙手都入鏡且擺出抱架，連續 2 秒才開始
+    const seen=i=>n[i].visibility>.6&&n[i].x>0&&n[i].x<1&&n[i].y>0&&n[i].y<1;
+    body.hint=![0,2,5].every(seen)?'看不到臉，請面向鏡頭':
+      ![15,16].every(seen)?'看不到雙手，請讓雙手入鏡':
+      !(guard(11,13,15)&&guard(12,14,16))?'請擺抱架：彎手肘、雙拳舉到下巴旁':'';
+    if(body.hint){samples=[];return}
+    samples.push({t:now,x:mid.x,y:mid.y,sw,hL:area.L,hR:area.R});
+    if(now-samples[0].t>2000){
+      const avg=k=>samples.reduce((s,o)=>s+o[k],0)/samples.length;
+      base={x:avg('x'),y:avg('y'),sw:avg('sw')};
+      // 基準：抱架時的拳頭面積；沒量到就用肩寬估計
+      for(const k of ['hL','hR']){const v=samples.map(o=>o[k]).filter(Boolean);
+        base[k]=v.length>5?v.reduce((x,y)=>x+y)/v.length:(base.sw*.25)**2}
+      state='fight';nextAt=now+1500;say('開打！');bell();
+    }
+    return;
+  }
+  if(state!=='fight')return;
+  const dx=(mid.x-base.x)/base.sw;
+  for(const [s,wi] of [['L',15],['R',16]])if(!near(s)&&n[wi].visibility>.5)lastW[s]=P(wi);
+  if(now>=holdAt)
+  // 下潛：肩膀比校正時低 0.45 個肩寬以上
+  dodge=(mid.y-base.y)/base.sw>.45?'D':dx<-.45?'L':dx>.45?'R':null;
+  if(dodge){mark={L:{},R:{}};return} // 閃躲中不偵測勾拳、上勾拳
+  // 座標為鏡像後的畫面比例 0~1。勾拳：外側 20% 進入、超過左右中線；上勾拳：下方 20% 進入、超過上下中線
+  for(const [s,wi] of [['L',15],['R',16]]){
+    if(near(s)){mark[s]={};continue}
+    const m=n[wi],z=mark[s];
+    if(m.visibility<.5||m.x<0||m.x>1||m.y<0||m.y>1)continue; // 看不清楚時保留先前紀錄
+    const x=1-m.x,out=s==='L'?x:1-x; // out：離自己那一側邊緣的距離
+    if(out<.2)z.side=now;
+    if(m.y>.8)z.low=now;
+    let k=null;
+    if(m.y<.5){if(now-z.low<=1000)k='U';z.low=0}
+    if(out>.5){if(!k&&now-z.side<=1000)k='H';z.side=0}
+    if(k&&now>=ready[s]){mark[s]={};punch(s,k,now)}
+  }
+}
+
+// 擊中音效：低頻悶響＋短促拍擊聲（不需音檔）
+let ac;
+function thud(delay=0,low=150){
+  if(!ac)return;
+  const t=ac.currentTime+delay,o=ac.createOscillator(),og=ac.createGain();
+  o.frequency.setValueAtTime(low,t);o.frequency.exponentialRampToValueAtTime(45,t+.12);
+  og.gain.setValueAtTime(.9,t);og.gain.exponentialRampToValueAtTime(.001,t+.16);
+  o.connect(og).connect(ac.destination);o.start(t);o.stop(t+.17);
+  const n=ac.createBufferSource(),b=ac.createBuffer(1,ac.sampleRate*.06|0,ac.sampleRate),d=b.getChannelData(0),ng=ac.createGain();
+  for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*(1-i/d.length)**2;
+  n.buffer=b;ng.gain.value=.5;n.connect(ng).connect(ac.destination);n.start(t);
+}
+
+// 開賽鐘聲：敲一下（金屬泛音合成）
+function bell(){
+  if(!ac)return;
+  {
+    const t=ac.currentTime;
+    [[1,.35],[2.76,.2],[5.4,.1]].forEach(([m,v])=>{
+      const o=ac.createOscillator(),a=ac.createGain(),len=1.6;
+      o.frequency.value=620*m;a.gain.setValueAtTime(v,t);a.gain.exponentialRampToValueAtTime(.001,t+len);
+      o.connect(a).connect(ac.destination);o.start(t);o.stop(t+len);
+    });
+  }
+}
+
+function punch(s,k,now){
+  thud(.16);
+  ready[s]=now+550;mine[s]={k,t:now};
+  foeHp=Math.max(0,foeHp-DMG[k]);hitAt=now+160;say(NAMES[s+k]+'命中！',ME);
+}
+
+function update(now){
+  if(state!=='fight')return;
+  if(!foe&&now>nextAt&&now>offFoe){const keys=Object.keys(NAMES);foe={id:keys[Math.random()*6|0],t:now,done:false}}
+  if(foe){
+    const e=now-foe.t;
+    if(e>950&&!foe.done){
+      foe.done=true;
+      if(BEATS[dodge]?.includes(foe.id)){offFoe=now+stun;say('閃過了！',ME)}
+      else{hp=Math.max(0,hp-DMG[foe.id[1]]-3);hurt=now;say('被'+NAMES[foe.id]+'打中',FOE);thud(0,110);navigator.vibrate?.(150)}
+    }
+    if(e>1300){foe=null;nextAt=now+600+Math.random()*1100}
+  }
+  if(hp<=0||foeHp<=0){
+    state='over';msg.textContent=foeHp<=0?'KO！你贏了':'你被擊倒了';menu.style.display='flex';
+  }
+}
+
+const dot=(x,y,r,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()};
+const limb=(pts,w,c)=>{g.strokeStyle=c;g.lineWidth=w;g.lineCap=g.lineJoin='round';g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.stroke()};
+const glove=(x,y,r,c)=>{dot(x,y,r,'#111');dot(x,y,r*.9,c);dot(x-r*.3,y-r*.3,r*.22,'#fff6')};
+const mix=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t];
+
+function drawFoe(now){
+  const hit=now>hitAt&&now<hitAt+180,cx=W/2+Math.sin(now/600)*U*.03+(hit?U*.04:0),cy=H*.4,skin=hit?'#ffb4a2':'#c98b62';
+  g.fillStyle=skin;g.beginPath();
+  [[-.27,-.08],[.27,-.08],[.15,.38],[-.15,.38]].forEach(([x,y])=>g.lineTo(cx+x*U,cy+y*U));g.fill();
+  g.fillStyle='#d62839';g.fillRect(cx-U*.17,cy+U*.34,U*.34,U*.13);
+  g.fillStyle='#fff';g.fillRect(cx-U*.17,cy+U*.34,U*.34,U*.025);
+  dot(cx,cy-U*.22,U*.13,skin);
+  g.fillStyle='#222';g.fillRect(cx-U*.07,cy-U*.245,U*.04,U*.018);g.fillRect(cx+U*.03,cy-U*.245,U*.04,U*.018);
+  // 對手的左手在畫面右側
+  for(const s of ['L','R']){
+    const d=s==='L'?1:-1,sh=[cx+d*U*.24,cy-U*.03];
+    const guard=[cx+d*U*.13,cy-U*.07,U*.085];let pos=guard,el=[cx+d*U*.3,cy+U*.17];
+    if(foe&&foe.id[0]===s){
+      const k=foe.id[1],e=now-foe.t;
+      const wind={S:[cx+d*U*.3,cy,U*.08],H:[cx+d*U*.55,cy-U*.14,U*.1],U:[cx+d*U*.27,cy+U*.36,U*.1]}[k];
+      const end=[W/2+d*U*.07,H*(k==='U'?.45:.53),U*.23];
+      if(e<750)pos=mix(guard,wind,Math.min(1,e/300));
+      else if(e<950)pos=mix(wind,end,(e-750)/200);
+      else pos=mix(end,guard,Math.min(1,(e-950)/300));
+      if(k==='H')el=[cx+d*U*.45,cy];
+    }
+    limb([sh,el,[pos[0],pos[1]]],U*.075,skin);
+    glove(...pos,'#d62839');
+  }
+}
+
+function drawMine(now){
+  for(const s of ['L','R']){
+    const d=s==='L'?-1:1;
+    if(state==='fight'&&!body?.hands[s]&&!(mine[s]&&now-mine[s].t<360))continue;
+    let pos=[W/2+d*U*.3,H*.82,U*.13];
+    if(body?.hands[s]&&base){
+      const p=body.hands[s],c=(v,l,h)=>Math.max(l,Math.min(h,v));
+      pos=[c(W/2+(p.x-body.mid.x)/base.sw*U*.3,U*.1,W-U*.1),c(H*.8+(p.y-body.mid.y)/base.sw*U*.25,H*.55,H*.95),U*.13];
+    }
+    const m=mine[s],t=m?(now-m.t)/360:1;
+    let elbow=[W/2+d*U*.55,H+U*.1];
+    if(t<1){
+      // 直拳走直線、勾拳從外側畫弧、上勾拳先下沉再往上
+      const hy=H*.4-U*.22,a=pos;
+      const to={S:[W/2+d*U*.02,hy+U*.03,U*.075],H:[W/2-d*U*.08,hy,U*.09],U:[W/2+d*U*.02,hy+U*.09,U*.09]}[m.k];
+      const c={S:mix(a,to,.5),H:[W/2+d*U*.75,hy+U*.05,U*.12],U:[W/2+d*U*.12,H*1.02,U*.15]}[m.k];
+      const at=t=>{const u=t<0?0:t<.45?t/.45:Math.max(0,1-(t-.45)/.55);return mix(mix(a,c,u),mix(c,to,u),u)};
+      if(t<.55)for(let i=4;i;i--){const q=at(t-i*.05);dot(q[0],q[1],q[2]*.8,`rgba(150,200,255,${.4-i*.08})`)}
+      pos=at(t);
+      const f=Math.sin(t*Math.PI);
+      if(m.k==='H')elbow=mix(elbow,[W/2+d*U*.65,H*.45],f);
+      if(m.k==='U')elbow=mix(elbow,[W/2+d*U*.3,H+U*.1],f);
+    }
+    limb([elbow,[pos[0],pos[1]]],pos[2]*.8,'#e0a882');
+    glove(...pos,'#2a6fdb');
+  }
+}
+
+function bar(x,w,v,c,label){g.fillStyle='#0006';g.fillRect(x,44,w,14);g.fillStyle=c;g.fillRect(x,44,w*v/100,14);g.fillStyle=c;g.font='bold 16px system-ui';g.textAlign='left';g.fillText(label,x,36)}
+
+function frame(now){
+  requestAnimationFrame(frame);
+  if(model&&state!=='menu'&&state!=='over')track(now);
+  update(now);
+  g.fillStyle='#14213d';g.fillRect(0,0,W,H);
+  g.fillStyle='#8d99ae';g.fillRect(0,H*.62,W,H*.38);
+  [.42,.5,.58].forEach((y,i)=>limb([[0,H*y],[W,H*y]],5,i===1?'#fff':'#d62839'));
+  if(state==='menu')return;
+  g.save();
+  if(dodge)g.translate(dodge==='L'?U*.12:dodge==='R'?-U*.12:0,dodge==='D'?-U*.14:0);
+  if(now<offFoe){g.translate(W/2,H*.7);g.rotate(Math.sin(now/130)*.13);g.translate(-W/2,-H*.7)}
+  drawFoe(now);g.restore();
+  drawMine(now);
+  bar(16,W*.4,hp,ME,'你 '+hp);bar(W*.6-16,W*.4,foeHp/2,FOE,'對手 '+foeHp);
+  // 上方訊息依序往下排，每行各占一列
+  let y=92;
+  const line=(t,c,size=18)=>{g.textAlign='center';g.fillStyle=c;g.font=`bold ${size}px system-ui`;g.fillText(t,W/2,y,W-24);y+=size+12};
+  if(state==='calib')line(!body?'請退後，讓臉和上半身入鏡':body.hint||'抱架正確，保持不動 '+Math.max(0,2-(samples.length?now-samples[0].t:0)/1000).toFixed(1)+' 秒',INFO);
+  else if(now-textAt<900)line(text,textColor,26);
+  if(state==='fight'){
+    if(foe&&!foe.done)line('⚠ '+NAMES[foe.id],FOE,24);
+    if(now<offFoe)line('💫 對手失去平衡',FOE);
+    // 下方訊息靠左排列，避開右下角的小螢幕
+    const low=(t,dy,size)=>{g.textAlign='left';g.fillStyle=ME;g.font=`bold ${size}px system-ui`;g.fillText(t,10,H-dy,W-124)};
+    low(fps.toFixed(0)+'fps',52,13);
+    low('左拳 '+ratio.L.toFixed(1)+'（最高 '+peak.L.toFixed(1)+'）',32,13);
+    low('右拳 '+ratio.R.toFixed(1)+'（最高 '+peak.R.toFixed(1)+'）',12,13);
+    if(dodge)low({L:'← 左閃',R:'右閃 →',D:'↓ 下潛'}[dodge],80,24);
+  }
+  if(now-hurt<250){g.fillStyle='#f003';g.fillRect(0,0,W,H)}
+}
+requestAnimationFrame(frame);
+</script></body></html>

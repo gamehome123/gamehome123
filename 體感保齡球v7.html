@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>體感保齡球</title>
+<style>
+*{box-sizing:border-box;margin:0;user-select:none;-webkit-user-select:none}
+body{background:#2b1d24;color:#fff;font:15px system-ui,"Noto Sans TC",sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#board{position:fixed;top:env(safe-area-inset-top);left:0;right:0;overflow-x:auto;background:#123f3ad9;z-index:1}
+table{border-collapse:collapse;width:100%;min-width:360px;text-align:center;font-size:11px}
+td{border:1px solid #6ff0d066;padding:2px;height:17px}tr.on{background:#0e8f7a}
+#panel{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#123f3aee;text-align:center}
+button{font:700 16px inherit;padding:10px 16px;margin:4px;border:0;border-radius:24px;background:#6ff0d0;color:#082b26}
+#big{position:fixed;top:38%;width:100%;text-align:center;font-size:44px;font-weight:900;text-shadow:0 3px 0 #0e8f7a,0 0 14px #000}
+</style>
+<canvas id="c"></canvas><div id="board"></div><div id="big"></div><button onclick="mute(this)" style="position:fixed;right:8px;top:17%;z-index:2;font-size:13px;padding:6px 12px">聲音：開</button><div id="panel"></div>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d'),G=9.81,R=4.3,COL=['#8b4fe0','#e0483f','#1f8fe0','#e8a317'];
+let W,H,players=[],turn=0,frame=0,state='menu',pins=[],ball={x:0,y:0,vx:0,vy:0},pos=0,cal=null,samples=[],grip={swing:0,roll:0},peak=0,peakT=0,armed=0,best=null,rollT=0,last=0,gotMotion=false,thr=1.2,sumR=0,sumF=0;
+const ARM=22; // 手臂長（球道單位），調大則左右位移更明顯
+
+function rack(){pins=[];let n=1;for(let r=0;r<4;r++)for(let i=0;i<=r;i++)pins.push({n:n++,x:(i-r/2)*12,y:720+r*10.4,vx:0,vy:0,down:false})}
+function panel(h){$('panel').innerHTML=h}
+function menu(){state='menu';rack();$('board').innerHTML='';panel(`<h2>體感保齡球</h2><p>10 局正規計分。選擇人數開始</p>${[1,2,3,4].map(n=>`<button onclick="start(${n})">${n} 人</button>`).join('')}`)}
+async function start(n){
+ audio();
+ try{if(window.DeviceMotionEvent&&DeviceMotionEvent.requestPermission&&await DeviceMotionEvent.requestPermission()!=='granted')alert('未允許動作感應，只能用按鈕投球')}catch(e){}
+ addEventListener('devicemotion',motion);
+ players=Array.from({length:n},(_,i)=>({name:'玩家'+(i+1),f:Array.from({length:10},()=>[])}));
+ turn=frame=0;rack();ready();
+}
+function ready(){
+ state='calib';hitOnce=false;slow=shake=0;cal=null;samples=[];grip={swing:0,roll:0,lat:0};phase='自然垂落';pos=0;ball={x:0,y:0,vx:0,vy:0};board();
+ panel(`<b style="color:${COL[turn]}">●</b> ${players[turn].name}，第 ${frame+1} 局第 ${players[turn].f[frame].length+1} 球
+ <p id="msg">手臂握手機自然垂下，靜止 2 秒</p>
+ <button onclick="move(-3)">◀ 左移</button><button onclick="move(3)">右移 ▶</button>
+ <p><label>投球靈敏門檻 <input type="range" min="0.5" max="2.5" step="0.1" value="${thr}" oninput="thr=+value"></label></p><div id="alt"></div>`);
+ setTimeout(()=>{if(!gotMotion&&$('alt'))$('alt').innerHTML='偵測不到感應器 <button onclick="release(1.8,0)">直接投球（測試）</button>'},1500);
+}
+function move(d){if(state=='calib'||state=='hold')ball.x=pos=Math.max(-18,Math.min(18,pos+d))}
+function say(t){if($('msg'))$('msg').textContent=t}
+
+// 感測融合：陀螺儀追蹤姿態，靜止時用重力修正漂移
+let U,F,A0,tPrev=0,eA=0,eG=0,phase='自然垂落',swingW=0;
+let aim=0,twist=0,relT=0;
+const dot3=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],unit=a=>{const n=Math.hypot(...a)||1;return a.map(v=>v/n)},lim=(v,m)=>Math.max(-m,Math.min(m,v));
+// 回傳手機座標的角速度（rad/s）。各手機 alpha/beta/gamma 對應軸不同：
+// 用兩種對應分別預測重力方向的變化，取誤差小者
+let Gp=null;
+function gyro(w,bias,n,dt){
+ const a=(w.alpha||0)-bias[0],b=(w.beta||0)-bias[1],c=(w.gamma||0)-bias[2];
+ const m=[[b,c,a],[a,b,c]].map(v=>v.map(x=>x*Math.PI/180));
+ if(Gp&&Math.hypot(...m[1])>1){const err=o=>{const d=cross(o,Gp);return Math.hypot(...n.map((q,i)=>q-(Gp[i]-d[i]*dt)))};eA+=err(m[0]);eG+=err(m[1])}
+ Gp=n;return eA<eG?m[0]:m[1]}
+
+function motion(e){
+ const a=e.accelerationIncludingGravity;if(!a||a.x==null)return;gotMotion=true;
+ const now=performance.now(),w=e.rotationRate||{};
+ if(state=='calib'){
+  const m=Math.hypot(a.x,a.y,a.z),spin=Math.hypot(w.alpha||0,w.beta||0,w.gamma||0);
+  if(spin>25||Math.abs(m-G)>1.2){samples=[];return say('請保持手臂自然垂直、不要晃動')}
+  samples.push({t:now,ga:w.alpha||0,gb:w.beta||0,gc:w.gamma||0,x:a.x,y:a.y,z:a.z});
+  const left=2000-(now-samples[0].t);
+  if(left>0)return say(`校正中… ${(left/1000).toFixed(1)} 秒`);
+  const av=k=>samples.reduce((s,v)=>s+v[k],0)/samples.length;
+  const bias=[av('ga'),av('gb'),av('gc')];let x=av('x'),y=av('y'),z=av('z'),len=Math.hypot(x,y);samples=[];
+  if(len<G*.75)return say('螢幕請朝向前方球道（Z 軸保持水平）後重試');
+  // 固定定義：上方中心線在 x>0、y<0；右方中心線在 x>0、y>0；前方=+Z（螢幕朝前）。
+   // （原前後左右中心線繞上下軸，由上往下看順時針轉 90 度）原始值需反號時（如 iOS），加速度也一併反號
+  const s=x<0?-1:1,ux=s*x/len,uy=s*y/len;
+  if(ux<.15)return say('無法分辨上下：請讓手機 +X 側朝上');
+  if(uy>-.05)return say('請讓手機 +Y 端（頂端）稍微朝右下方傾斜後重試');
+  const F0=[0,0,1],R0=cross(F0,[ux,uy,0]); // 右方 = 前 × 上
+  cal={s,F0,R0,bias,gyro:w.alpha!=null||w.gamma!=null};U=[ux,uy,0];F=F0.slice();A0=[-ux,-uy,0];tPrev=now;eA=eG=0;Gp=null;state='hold';armed=now+500;peak=0;navigator.vibrate&&navigator.vibrate(150);SFX.ready();
+  say('校正完成！向後擺，再往前把球丟出去');
+ }else if(state=='hold'){
+  const c=cal,g3=[a.x,a.y,a.z].map(v=>c.s*v/G),dt=Math.min(.05,(now-tPrev)/1000);tPrev=now;
+  const l=e.acceleration,hasL=l&&l.x!=null;
+  const om=c.gyro?gyro(w,c.bias,unit(hasL?g3.map((q,i)=>q-c.s*[l.x,l.y,l.z][i]/G):g3),dt):[0,0,0];
+  const turnV=v=>{const d=cross(om,v);return v.map((q,i)=>q-d[i]*dt)};
+  U=unit(turnV(U));F=turnV(F);
+  if(!c.gyro||(Math.abs(Math.hypot(...g3)-1)<.08&&Math.hypot(...om)<.7)){const n=unit(g3),k=c.gyro?.05:.25;U=unit(U.map((q,i)=>q*(1-k)+n[i]*k))}
+  const d=dot3(F,U);F=unit(F.map((q,i)=>q-U[i]*d));
+  const R=cross(F,U),th=Math.atan2(-dot3(A0,F),-dot3(A0,U));
+  swingW=c.gyro?-dot3(om,R):(th-grip.swing)/(dt||1);
+  grip.swing=th;grip.lat=Math.asin(lim(dot3(A0,R),1));grip.roll=Math.atan2(-dot3(F,c.R0),dot3(R,c.R0));
+  const lin=hasL?[l.x,l.y,l.z].map(v=>c.s*v/G):g3.map((q,i)=>q-U[i]);
+  // 後上方向加速度加上繞 Z 軸逆時針旋轉，判定為往後擺
+  // 左右擺：世界座標 x=右、y=前、z=上。繞 y 軸角速度（面向 +y 看逆時針為正＝往右）配合側向／向上加速度
+  const latW=c.gyro?-dot3(om,F):0,aR=dot3(lin,R),aU=dot3(lin,U),side=latW>0?1:-1,name=side>0?'往右擺':'往左擺';
+  if(Math.abs(latW)>.5&&Math.abs(latW)>Math.abs(swingW)&&(phase==name||aR*side>.08||aU>.08))phase=name;
+  else if(swingW>.5&&(phase=='往後擺'||dot3(lin,F)<-.05||dot3(lin,U)>.05||th>.25))phase='往後擺';
+  else if(swingW<-.5)phase='往前揮';
+  else if(Math.abs(swingW)<.25)phase=th>.3?'後擺頂點':th<-.3?'手在前方':grip.lat>.2?'手在右側':grip.lat<-.2?'手在左側':'自然垂落';
+  ball.x=lim(pos+Math.sin(grip.lat)*ARM,19); // 球跟著手左右移動
+  // 出手方向：前後／左右中心線所形成水平面上，超過閾值的最大 g 力方向
+  const up=dot3(lin,U),hor=lin.map((q,k)=>q-U[k]*up),h=Math.hypot(...hor),fa=dot3(hor,F),ra=dot3(hor,R);
+  if(now<armed)return;
+  if(!peakT&&h>thr&&fa>0&&swingW<-1&&th<.6){peakT=now;peak=0}
+  if(peakT){
+   // 球道方向＝此刻的前中心線（已含手腕旋轉），夾角＝出手方向－球道方向
+   if(fa>0&&h>peak){peak=h;aim=Math.atan2(ra,fa)}
+   if(now-peakT>120){peakT=0;release(peak,aim)}
+  }
+ }else if(state=='roll'&&cal&&cal.gyro&&!ball.set){
+  // 出手後 0.3 秒內，手腕繞上下中心線的旋轉決定球的旋轉方向
+  const c=cal,dt=Math.min(.05,(now-tPrev)/1000),l=e.acceleration,hasL=l&&l.x!=null;tPrev=now;
+  const om=gyro(w,c.bias,unit([a.x,a.y,a.z].map((v,k)=>c.s*(v-(hasL?[l.x,l.y,l.z][k]:0))/G)),dt);
+  U=unit(cross(om,U).map((q,k)=>U[k]-q*dt));
+  twist+=dot3(om,U)*dt;
+  if(now-relT>300)setSpin(twist);
+ }
+}
+// 旋轉方向：由上往下看，逆時針(+)往左彎、順時針(-)往右彎
+function setSpin(t){
+ const b=ball;b.set=true;b.spin=Math.abs(t)<.15?0:t>0?1:-1;
+ const k=Math.min(.5,Math.abs(b.yaw));
+ b.turnY=450-600*k; // 夾角越大越早轉彎
+ b.hook=-b.spin*b.vy*k*.12*b.vy/(720-b.turnY); // 夾角越大偏離角度越大
+ if(b.spin)say($('msg').textContent+`，${b.spin>0?'逆':'順'}時針旋轉`);
+}
+function release(p,yaw=0){
+ if(state!='calib'&&state!='hold')return;
+ state='roll';rollT=0;peakT=0;
+ const vy=Math.min(520,230+p*80),x=lim(pos+Math.sin(grip.lat||0)*ARM,19);
+ SFX.roll();ball={x,y:0,vx:vy*lim(yaw,.5)*.06,vy,hook:0,yaw,turnY:0,spin:0,set:false,gut:false};
+ twist=0;relT=performance.now();
+ say(`出手！力道 ${p.toFixed(1)} g，方向${yaw<-.03?'偏左':yaw>.03?'偏右':'正中'} ${Math.abs(yaw*57.3).toFixed(0)}°`);
+}
+
+let cam=-90,slow=0,hitOnce=false,shake=0,AC,out,rumble,lastClack=0,muted=false,beat=0,bits=[],mus;
+function audio(){
+ if(AC){AC.resume();return}const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
+ AC=new C();out=AC.createGain();out.connect(AC.destination);
+ const n=AC.createBufferSource();n.buffer=noiseBuf(2);n.loop=true;const f=AC.createBiquadFilter();f.frequency.value=180;rumble=AC.createGain();rumble.gain.value=0;n.connect(f).connect(rumble).connect(out);n.start();
+ mus=AC.createGain();mus.connect(out);
+ // 原創背景音樂：C 大調輕快搖擺，16 小節一循環
+ let next=0;
+ setInterval(()=>{if(AC.state!='running')return;const t=AC.currentTime,E=.234;if(next<t)next=t+.05;
+  while(next<t+.3){const i=beat%8,bar=(beat>>3)%16,d=next-t+(i%2?.04:0);
+   const C=[48,57,53,55,48,52,53,55,57,52,53,48,50,55,48,55][bar],min=[57,52,50].includes(C),ch=[0,min?3:4,7];
+   mus.gain.setTargetAtTime(state=='roll'?.35:state=='result'?.15:1,t,.2);
+   if(i%2==0)tone(mf(C-(i%4?5:12)),.3,'triangle',.11,d,mus); // 跳動低音
+   if(i==2||i==6)for(const n of ch)tone(mf(C+12+n),.12,'square',.014,d,mus); // 反拍和弦
+   const M=['7..4.57.','9.7.4...','5..9.c9.','7.....2.','4.7.c.b7','b..7.4..','9.c.9.5.','7...b.e.',
+            'c.9.4.9.','b.7.4...','9..5.9c.','e.c.7...','5.9.e.c9','b.7.2.5.','4.7.c...','....7.9b'][bar][i];
+   if(M!='.')tone(mf(60+parseInt(M,16)),.26,'triangle',.07,d,mus);
+   noise(.04,i%2?.035:.018,d,'highpass',7000,mus);if(i==0||i==4)tone(70,.12,'sine',.16,d,mus);
+   next+=E;beat++}},100);
+ addEventListener('click',e=>{if(e.target.tagName=='BUTTON')tone(880,.07,'square',.05)});
+}
+const mf=n=>440*2**((n-69)/12);
+function noise(dur,vol,delay=0,type='lowpass',freq=1000,dest=out){if(!AC)return;const n=AC.createBufferSource(),f=AC.createBiquadFilter();n.buffer=noiseBuf(dur);f.type=type;f.frequency.value=freq;n.connect(f);env(f,dur,vol,delay,dest)}
+function glide(f0,f1,dur,vol,type='sine',delay=0){if(!AC)return;const o=AC.createOscillator(),t=AC.currentTime+delay;o.type=type;o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur);env(o,dur,vol,delay)}
+const seq=(ns,step,dur,type,vol,delay=0)=>ns.forEach((n,i)=>tone(mf(n),dur,type,vol,delay+i*step));
+const SFX={
+ ready:()=>seq([76,83],.09,.2,'sine',.15),
+ roll:()=>{noise(.3,.2,0,'bandpass',900);glide(140,50,.25,.5,'sine',.12);noise(.15,.3,.12,'lowpass',400)},
+ crash:v=>{const k=Math.min(1,v/400);noise(.5,.45*k,0,'bandpass',1800);glide(160,60,.3,.4*k);for(let i=0;i<7;i++)glide(500+Math.random()*700,250,.08,.1*k,'triangle',.03+i*.045)},
+ gutter:()=>{glide(120,55,.35,.45);noise(.6,.25,.05,'lowpass',250)},
+ strike:()=>{seq([72,76,79,84,79,84,88],.09,.28,'square',.09);seq([60,64,67,72],0,.9,'triangle',.08,.65);noise(1.8,.16,.3,'bandpass',1200)},
+ spare:()=>{seq([72,76,79,84],.1,.3,'triangle',.16);noise(1,.09,.2,'bandpass',1300)},
+ count:n=>seq(n>6?[72,76,79]:[72,76],.11,.2,'triangle',.13),
+ miss:()=>seq([64,63,62,58],.17,.3,'sawtooth',.07),
+ over:()=>seq([72,72,72,76,79,76,79,84],.14,.35,'square',.09)
+};
+function noiseBuf(sec){const b=AC.createBuffer(1,AC.sampleRate*sec,AC.sampleRate),d=b.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;return b}
+function env(node,dur,vol,delay,dest=out){const a=AC.createGain(),t=AC.currentTime+delay;a.gain.setValueAtTime(vol,t);a.gain.exponentialRampToValueAtTime(.001,t+dur);node.connect(a).connect(dest);node.start(t);node.stop(t+dur)}
+function tone(f,dur,type,vol,delay=0,dest=out){if(!AC)return;const o=AC.createOscillator();o.type=type;o.frequency.value=f;env(o,dur,vol,delay,dest)}
+function clack(v){if(!AC||performance.now()-lastClack<35)return;lastClack=performance.now();const vol=Math.min(.5,v/300);
+ const n=AC.createBufferSource();n.buffer=noiseBuf(.12);env(n,.12,vol,0);tone(700+Math.random()*500,.09,'square',vol*.3)}
+function mute(b){muted=!muted;audio();if(out)out.gain.value=muted?0:1;b.textContent=muted?'聲音：關':'聲音：開'}
+function impact(B,v){clack(v);if(!B.z)B.vz=Math.min(75,v*.25);if(!hitOnce){SFX.crash(v);hitOnce=true;slow=.6;shake=1}}
+function fx(dt){
+ for(const p of pins)if(p.down){p.a=Math.min(1,(p.a||0)+dt*5);p.z=Math.max(0,(p.z||0)+(p.vz||0)*dt);p.vz=p.z?p.vz-220*dt:0}
+ const to=state=='roll'||state=='result'?Math.max(-90,Math.min(610,ball.y-110)):-90;cam+=(to-cam)*Math.min(1,dt*(state=='roll'?7:4));
+ shake=Math.max(0,shake-dt*3);
+ if(rumble)rumble.gain.value=state=='roll'&&ball.y<760?(ball.gut?.25:.5)*ball.vy/520:0;
+ for(const c of bits){c.x+=c.vx*dt;c.y+=c.vy*dt;c.vy+=300*dt}bits=bits.filter(c=>c.y<H);
+}
+function party(big){for(let i=0;i<(big?120:40);i++)bits.push({x:W/2,y:H*.4,vx:(Math.random()-.5)*500,vy:-Math.random()*450,c:['#6ff0d0','#ffd23f','#ff5d8f','#fff'][i%4]});}
+
+function step(dt){
+ rollT+=dt;const b=ball;
+ if(!b.gut){if(b.y>b.turnY)b.vx+=b.hook*dt;if(Math.abs(b.x)>20.75){SFX.gutter();b.gut=true;b.x=Math.sign(b.x)*24;b.vx=0}}
+ b.x+=b.vx*dt;b.y+=b.vy*dt;
+ const live=pins.filter(p=>!p.gone);
+ for(const p of live){p.x+=p.vx*dt;p.y+=p.vy*dt;const k=Math.pow(.2,dt);p.vx*=k;p.vy*=k;
+  if(Math.abs(p.x)>23){p.vx*=-.5;p.x=Math.sign(p.x)*23}}
+ const hit=(A,B,mA,mB,d)=>{const dx=B.x-A.x,dy=B.y-A.y,n=Math.hypot(dx,dy)||1;if(n>=d)return;
+  const nx=dx/n,ny=dy/n,v=(A.vx-B.vx)*nx+(A.vy-B.vy)*ny;if(v<=0)return;
+  const j=1.7*v/(1/mA+1/mB);A.vx-=j*nx/mA;A.vy-=j*ny/mA;B.vx+=j*nx/mB+(Math.random()-.5)*12;B.vy+=j*ny/mB;
+  if(v>8){B.down=true;if(A.n)A.down=true;impact(B,v)}};
+ if(!b.gut&&b.y<775)for(const p of live)hit(b,p,15,3.5,R+2.4);
+ for(let i=0;i<live.length;i++)for(let j=i+1;j<live.length;j++){const A=live[i],B=live[j];hit(A,B,3.5,3.5,A.down||B.down?9:4.8);hit(B,A,3.5,3.5,A.down||B.down?9:4.8)}
+ if(rollT>6||(b.y>800&&live.every(p=>Math.hypot(p.vx,p.vy)<6)))finish();
+}
+function finish(){
+ state='result';const P=players[turn],f=P.f[frame],fresh=pins.filter(p=>!p.gone).length;
+ const n=pins.filter(p=>p.down&&!p.gone).length,strike=n==10&&fresh==10,spare=n==fresh&&n>0&&!strike;
+ f.push(n);pins.forEach(p=>{if(p.down)p.gone=true});
+ let t=strike?'全倒！':spare?'補中！':n?`擊倒 ${n} 瓶`:ball.gut?'洗溝':'沒打中';
+ if(strike){let c=0;const all=P.f.flat();while(all[all.length-1-c]==10)c++;if(c>1)t+=`<div style="font-size:24px">連續 ${c} 次全倒</div>`}
+ $('big').innerHTML=t;board();if(strike||spare)party(strike);if(strike)SFX.strike();else if(spare)SFX.spare();else if(n)SFX.count(n);else SFX.miss();
+ const done=frame<9?f[0]==10||f.length==2:f.length==3||(f.length==2&&f[0]+f[1]<10);
+ setTimeout(()=>{$('big').innerHTML='';
+  if(done){turn=(turn+1)%players.length;if(!turn)frame++;rack()}
+  else if(pins.every(p=>p.gone))rack();
+  else pins.forEach(p=>{p.vx=p.vy=0});
+  frame>9?over():ready()},2200);
+}
+function totals(P){const r=P.f.flat(),out=[];let i=0,s=0;
+ for(let f=0;f<10;f++){const a=r[i],b=r[i+1],c=r[i+2];
+  if(a==10){if(c==null)break;s+=10+b+c;i++}
+  else{if(b==null)break;if(a+b==10){if(c==null)break;s+=10+c}else s+=a+b;i+=2}
+  out.push(s)}
+ return out}
+function marks(f){return f.map((v,i)=>i&&f[i-1]<10&&f[i-1]+v==10?'／':v==10?'✕':v||'－').join(' ')}
+function board(){$('board').innerHTML='<table><tr><td></td>'+[...Array(10)].map((_,i)=>`<td>${i+1}</td>`).join('')+'</tr>'+players.map((P,i)=>{const t=totals(P);return`<tr class="${i==turn?'on':''}"><td rowspan=2>${P.name}</td>${P.f.map(f=>`<td>${marks(f)}</td>`).join('')}</tr><tr class="${i==turn?'on':''}">${P.f.map((_,k)=>`<td><b>${t[k]??''}</b></td>`).join('')}</tr>`}).join('')+'</table>'}
+function over(){state='menu';SFX.over();board();const r=players.map(P=>[totals(P)[9],P.name]).sort((a,b)=>b[0]-a[0]);
+ panel(`<h2>結果</h2>${r.map(x=>`<p>${x[1]}：${x[0]} 分</p>`).join('')}<button onclick="menu()">再玩一次</button>`)}
+
+function poly(pts,c){g.fillStyle=c;g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.fill()}
+function dot(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+function oval(x,y,rx,ry,c){g.fillStyle=c;g.beginPath();g.ellipse(x,y,rx,ry,0,0,7);g.fill()}
+function shade(x,y,r,c){const q=g.createRadialGradient(x-r*.35,y-r*.4,r*.1,x,y,r);q.addColorStop(0,'#fff');q.addColorStop(.3,c);q.addColorStop(1,'#1b1030');return q}
+function pin(s){
+ const q=g.createLinearGradient(-2.5*s,0,2.5*s,0);q.addColorStop(0,'#c9c6d2');q.addColorStop(.35,'#fff');q.addColorStop(1,'#a9a3b8');
+ g.fillStyle=q;g.beginPath();g.moveTo(-1.3*s,0);g.bezierCurveTo(-3.4*s,-3*s,-2.6*s,-7*s,-s,-9*s);g.bezierCurveTo(-.6*s,-10.5*s,-1.7*s,-11*s,-1.5*s,-12.8*s);
+ g.bezierCurveTo(-1.2*s,-15.3*s,1.2*s,-15.3*s,1.5*s,-12.8*s);g.bezierCurveTo(1.7*s,-11*s,.6*s,-10.5*s,s,-9*s);g.bezierCurveTo(2.6*s,-7*s,3.4*s,-3*s,1.3*s,0);g.fill();
+ g.fillStyle='#e0364f';g.fillRect(-1.1*s,-10.4*s,2.2*s,.5*s);g.fillRect(-1.2*s,-9.4*s,2.4*s,.5*s)}
+function draw(){
+ const F=Math.min(W,600)*1.7,hz=H*.3,k=shake*6*(Math.random()-.5);
+ const P=(x,y,z=0)=>{const s=F/Math.max(30,y-cam);return[W/2+x*s,hz+(30-z)*s*.9,s]};
+ const strip=(a,b,c,y0=cam+30,y1=790)=>{if(y1>y0)poly([P(a,y0),P(b,y0),P(b,y1),P(a,y1)],c)};
+ g.fillStyle='#3a2326';g.fillRect(0,0,W,H);g.save();g.translate(k,k);
+ const q=P(0,790,0),u=q[2],top=q[1]-34*u;
+ g.fillStyle='#8fd0e8';g.fillRect(0,0,W,top);
+ for(let i=0;i<24;i++)oval(i*W/22,top-12-(i*37%23),30,18,i%2?'#2f8f4e':'#49ad5c');
+ g.fillStyle='#7a4a38';g.fillRect(-9,top,W+18,q[1]-top);
+ const wood=g.createLinearGradient(0,q[1],0,H);wood.addColorStop(0,'#c9762f');wood.addColorStop(.5,'#f3a548');wood.addColorStop(1,'#e8933a');
+ for(const o of[-62,0,62]){
+  strip(o-31,o+31,'#8a5a48');strip(o-28,o+28,'#22232c');strip(o-20.75,o+20.75,wood);
+  for(let i=-18;i<20;i+=4)strip(o+i,o+i+.25,'#0002');
+  strip(o-3,o+3,'#fff1');
+  for(const d of[-1,1]){strip(o+d*28,o+d*29.5,'#b9c8dc');strip(o+d*20.75,o+d*21.5,'#8e9bb0')}
+  poly([P(o-24,790,22),P(o+24,790,22),P(o+24,790),P(o-24,790)],'#111018');
+  poly([P(o-23,789,30),P(o+23,789,30),P(o+23,789,22),P(o-23,789,22)],'#22c7a5');
+  const t=P(o,789,26);g.fillStyle='#fff';g.font=`900 ${5*t[2]}px system-ui`;g.textAlign='center';g.textBaseline='middle';g.fillText('STAR LANE',t[0],t[1]);
+  if(o)for(let r=0;r<4;r++)for(let i=0;i<=r;i++){const a=P(o+(i-r/2)*12,720+r*10.4);g.save();g.translate(a[0],a[1]);pin(a[2]);g.restore()}
+ }
+ for(let i=-3;i<4;i++){const y=180-Math.abs(i)*12;if(y>cam+40)poly([P(i*5-1,y),P(i*5+1,y),P(i*5,y+12)],'#4a2a1c')}
+ if(state=='calib'||state=='hold')for(let y=10;y<200;y+=30)if(y>cam+40)strip(pos-1.2,pos+1.2,COL[turn]+'cc',y,y+17);
+ const drawBall=()=>{if(state!='roll'&&state!='result')return;
+  const z=ball.gut?R-2:R,[x,y,s]=P(ball.x,ball.y,z),r=R*s,a=ball.y/R;
+  oval(x,y+r,r,r*.3,'#0005');dot(x,y,r,shade(x,y,r,COL[turn]));
+  const q=(ball.spin||0)*(rollT||0)*10; // 繞上下中心線自轉
+  for(const d of[0,.45,.9]){const h=(d-.45)*1.3+q,c=Math.cos(a+d);if(c>0&&Math.cos(h)>0)oval(x+Math.sin(h)*r*.6,y-Math.sin(a+d)*r*.7,r*.1,r*.1*c,'#1d1020')}};
+ let drawn=false;
+ for(const p of pins.filter(p=>!p.gone).sort((a,b)=>b.y-a.y)){
+  if(!drawn&&p.y<ball.y){drawBall();drawn=true}
+  const[x,y,s]=P(p.x,p.y),a=p.a||0;oval(x,y,3*s,.8*s,'#0004');
+  if(!a){g.save();g.translate(x,y);g.scale(1,-.3);g.globalAlpha=.2;pin(s);g.restore()}
+  g.save();g.translate(x,y-((p.z||0)+a*2.5)*s);g.rotate(a*(p.vx<0?-1.5:1.5)+(p.z||0)*.04);pin(s);g.restore()}
+ if(!drawn)drawBall();
+ g.restore();
+ // 持球手臂：以肩膀為支點擺動，球上指孔依三軸姿勢旋轉
+ if(state=='calib'||state=='hold'){
+  const L=H*.27,sw=grip.swing,ro=grip.roll,sx=W/2+W*.2+pos*2,sy=H*.34;
+  const bx=sx-W*.08+Math.sin(grip.lat)*L,by=sy+Math.cos(sw)*L,r=Math.min(W,H)*.09*(1+Math.sin(sw)*.35);
+  g.lineCap='round';g.beginPath();g.moveTo(sx,sy);g.lineTo(bx,by-r*.7);g.strokeStyle='#f0b58c';g.lineWidth=20;g.stroke();
+  dot(sx,sy,24,shade(sx,sy,24,'#e86aa6'));dot(bx,by,r,shade(bx,by,r,COL[turn]));
+  for(let[x,y,z]of[[-.25,.85,.3],[.25,.85,.3],[0,.55,.75]]){
+   [y,z]=[y*Math.cos(sw)-z*Math.sin(sw),y*Math.sin(sw)+z*Math.cos(sw)];
+   [x,y]=[x*Math.cos(ro)-y*Math.sin(ro),x*Math.sin(ro)+y*Math.cos(ro)];
+   const n=Math.hypot(x,y,z);if(z>0)dot(bx+x/n*r,by-y/n*r,r*.11,'#1d1020')}
+  dot(bx,by-r*.9,13,'#f0b58c');
+  g.fillStyle='#fff';g.font='13px system-ui';g.textAlign='center';g.fillText(`${phase}　前後 ${(sw*57.3|0)}°　左右 ${(grip.lat*57.3|0)}°　手腕 ${(ro*57.3|0)}°`,W/2,H*.27);
+  // 側視圖：面向螢幕看，左為前方、右為後方
+  const ox=58,oy=H*.34,hx=ox+Math.sin(sw)*42,hy=oy+Math.cos(sw)*42;
+  g.fillStyle='#0008';g.fillRect(8,oy-48,100,118);g.strokeStyle='#f0b58c';g.lineWidth=6;g.beginPath();g.moveTo(ox,oy);g.lineTo(hx,hy);g.stroke();
+  dot(ox,oy,6,'#e86aa6');dot(hx,hy,10,COL[turn]);g.fillStyle='#fff';g.fillText('前　　　後',ox,oy+60);
+ }
+ // 瓶位圖
+ for(const p of pins)dot(34+p.x*1.1,H*.17+(750-p.y)*1.1,5,p.gone?'#0006':'#fff');
+ for(const c of bits){g.fillStyle=c.c;g.fillRect(c.x,c.y,6,9)}
+}
+function size(){W=innerWidth;H=innerHeight;const d=devicePixelRatio||1;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
+onresize=size;size();menu();
+(function loop(t){const dt=Math.min(.033,(t-last)/1000||0);last=t;const sd=slow>0?dt*.35:dt;slow-=dt;if(state=='roll')for(let i=0;i<4&&state=='roll';i++)step(sd/4);fx(sd);draw();requestAnimationFrame(loop)})(0);
+</script>
+</html>

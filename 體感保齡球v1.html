@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>體感保齡球</title>
+<style>
+*{box-sizing:border-box;margin:0;user-select:none;-webkit-user-select:none}
+body{background:#2b1d24;color:#fff;font:15px system-ui,"Noto Sans TC",sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#board{position:fixed;top:env(safe-area-inset-top);left:0;right:0;overflow-x:auto;background:#123f3ad9;z-index:1}
+table{border-collapse:collapse;width:100%;min-width:360px;text-align:center;font-size:11px}
+td{border:1px solid #6ff0d066;padding:2px;height:17px}tr.on{background:#0e8f7a}
+#panel{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#123f3aee;text-align:center}
+button{font:700 16px inherit;padding:10px 16px;margin:4px;border:0;border-radius:24px;background:#6ff0d0;color:#082b26}
+#big{position:fixed;top:38%;width:100%;text-align:center;font-size:44px;font-weight:900;text-shadow:0 3px 0 #0e8f7a,0 0 14px #000}
+</style>
+<canvas id="c"></canvas><div id="board"></div><div id="big"></div><div id="panel"></div>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d'),G=9.81,R=4.3,COL=['#8b4fe0','#e0483f','#1f8fe0','#e8a317'];
+let W,H,players=[],turn=0,frame=0,state='menu',pins=[],ball={x:0,y:0,vx:0,vy:0},pos=0,cal=null,samples=[],grip={swing:0,roll:0},peak=0,peakT=0,armed=0,rollT=0,last=0,gotMotion=false,thr=1.2;
+
+function rack(){pins=[];let n=1;for(let r=0;r<4;r++)for(let i=0;i<=r;i++)pins.push({n:n++,x:(i-r/2)*12,y:720+r*10.4,vx:0,vy:0,down:false})}
+function panel(h){$('panel').innerHTML=h}
+function menu(){state='menu';rack();$('board').innerHTML='';panel(`<h2>體感保齡球</h2><p>10 局正規計分。選擇人數開始</p>${[1,2,3,4].map(n=>`<button onclick="start(${n})">${n} 人</button>`).join('')}`)}
+async function start(n){
+ try{if(window.DeviceMotionEvent&&DeviceMotionEvent.requestPermission&&await DeviceMotionEvent.requestPermission()!=='granted')alert('未允許動作感應，只能用按鈕投球')}catch(e){}
+ addEventListener('devicemotion',motion);
+ players=Array.from({length:n},(_,i)=>({name:'玩家'+(i+1),f:Array.from({length:10},()=>[])}));
+ turn=frame=0;rack();ready();
+}
+function ready(){
+ state='calib';cal=null;samples=[];grip={swing:0,roll:0};pos=0;ball={x:0,y:0,vx:0,vy:0};board();
+ panel(`<b style="color:${COL[turn]}">●</b> ${players[turn].name}，第 ${frame+1} 局第 ${players[turn].f[frame].length+1} 球
+ <p id="msg">手臂握手機自然垂下，靜止 2 秒</p>
+ <button onclick="move(-3)">◀ 左移</button><button onclick="move(3)">右移 ▶</button>
+ <p><label>投球靈敏門檻 <input type="range" min="0.5" max="2.5" step="0.1" value="${thr}" oninput="thr=+value"></label></p><div id="alt"></div>`);
+ setTimeout(()=>{if(!gotMotion&&$('alt'))$('alt').innerHTML='偵測不到感應器 <button onclick="release(1.8,0)">直接投球（測試）</button>'},1500);
+}
+function move(d){if(state=='calib'||state=='hold')ball.x=pos=Math.max(-18,Math.min(18,pos+d))}
+function say(t){if($('msg'))$('msg').textContent=t}
+
+function motion(e){
+ const a=e.accelerationIncludingGravity;if(!a||a.x==null)return;gotMotion=true;
+ const now=performance.now(),w=e.rotationRate||{};
+ if(state=='calib'){
+  const m=Math.hypot(a.x,a.y,a.z),spin=Math.hypot(w.alpha||0,w.beta||0,w.gamma||0);
+  if(spin>25||Math.abs(m-G)>1.2){samples=[];return say('請保持手臂自然垂直、不要晃動')}
+  samples.push({t:now,x:a.x,y:a.y,z:a.z});
+  const left=2000-(now-samples[0].t);
+  if(left>0)return say(`校正中… ${(left/1000).toFixed(1)} 秒`);
+  const av=k=>samples.reduce((s,v)=>s+v[k],0)/samples.length;
+  let x=av('x'),y=av('y'),z=av('z'),len=Math.hypot(x,y);samples=[];
+  if(len<G*.75)return say('螢幕請朝左右側（Z 軸保持水平）後重試');
+  // 固定定義：上方中心線在 x>0、y<0；前方中心線在 x>0、y>0。原始值需反號時（如 iOS），加速度也一併反號
+  const s=x<0?-1:1,ux=s*x/len,uy=s*y/len;
+  if(ux<.15)return say('無法分辨上下：請讓手機 +X 側朝上');
+  if(uy>-.05)return say('請讓手機 +Y 端（頂端）稍微朝前下方傾斜後重試');
+  const fx=-uy,fy=ux; // 前方 = Z(左) × 上，必為 x>0、y>0
+  cal={s,ux,uy,fx,fy,z:s*z/G};state='hold';armed=now+500;peak=0;navigator.vibrate&&navigator.vibrate(150);
+  say('校正完成！向後擺，再往前把球丟出去');
+ }else if(state=='hold'){
+  const c=cal,gx=c.s*a.x/G,gy=c.s*a.y/G,gz=c.s*a.z/G,u=gx*c.ux+gy*c.uy,f=gx*c.fx+gy*c.fy;
+  // 手臂擺動時手機俯仰，重力在前後軸的分量隨之改變
+  grip.swing+=(Math.max(-1.5,Math.min(1.5,Math.atan2(-f,u)))-grip.swing)*.2;
+  grip.roll+=(Math.asin(Math.max(-1,Math.min(1,gz-c.z)))-grip.roll)*.2;
+  const l=e.acceleration;
+  const ay=(l&&l.y!=null?c.s*l.y:c.s*a.y-G*c.uy)/G;
+  if(now<armed)return;
+  if(!peakT&&ay>thr){peakT=now;peak=ay}
+  if(peakT){peak=Math.max(peak,ay);if(now-peakT>120){peakT=0;release(peak,grip.roll)}}
+ }
+}
+function release(p,roll){
+ if(state!='calib'&&state!='hold')return;
+ state='roll';rollT=0;peakT=0;
+ ball={x:pos,y:0,vx:roll*14,vy:Math.min(520,230+p*80),hook:-roll*22,gut:false};
+ say(`出手！力道 ${p.toFixed(1)} g`);
+}
+
+function step(dt){
+ rollT+=dt;const b=ball;
+ if(!b.gut){if(b.y>300)b.vx+=b.hook*dt;if(Math.abs(b.x)>20.75){b.gut=true;b.x=Math.sign(b.x)*24;b.vx=0}}
+ b.x+=b.vx*dt;b.y+=b.vy*dt;
+ const live=pins.filter(p=>!p.gone);
+ for(const p of live){p.x+=p.vx*dt;p.y+=p.vy*dt;const k=Math.pow(.2,dt);p.vx*=k;p.vy*=k;
+  if(Math.abs(p.x)>23){p.vx*=-.5;p.x=Math.sign(p.x)*23}}
+ const hit=(A,B,mA,mB,d)=>{const dx=B.x-A.x,dy=B.y-A.y,n=Math.hypot(dx,dy)||1;if(n>=d)return;
+  const nx=dx/n,ny=dy/n,v=(A.vx-B.vx)*nx+(A.vy-B.vy)*ny;if(v<=0)return;
+  const j=1.7*v/(1/mA+1/mB);A.vx-=j*nx/mA;A.vy-=j*ny/mA;B.vx+=j*nx/mB+(Math.random()-.5)*12;B.vy+=j*ny/mB;
+  if(v>8){B.down=true;if(A.n)A.down=true}};
+ if(!b.gut&&b.y<775)for(const p of live)hit(b,p,15,3.5,R+2.4);
+ for(let i=0;i<live.length;i++)for(let j=i+1;j<live.length;j++){const A=live[i],B=live[j];hit(A,B,3.5,3.5,A.down||B.down?9:4.8);hit(B,A,3.5,3.5,A.down||B.down?9:4.8)}
+ if(rollT>6||(b.y>800&&live.every(p=>Math.hypot(p.vx,p.vy)<6)))finish();
+}
+function finish(){
+ state='result';const P=players[turn],f=P.f[frame],fresh=pins.filter(p=>!p.gone).length;
+ const n=pins.filter(p=>p.down&&!p.gone).length,strike=n==10&&fresh==10,spare=n==fresh&&n>0&&!strike;
+ f.push(n);pins.forEach(p=>{if(p.down)p.gone=true});
+ let t=strike?'全倒！':spare?'補中！':n?`擊倒 ${n} 瓶`:ball.gut?'洗溝':'沒打中';
+ if(strike){let c=0;const all=P.f.flat();while(all[all.length-1-c]==10)c++;if(c>1)t+=`<div style="font-size:24px">連續 ${c} 次全倒</div>`}
+ $('big').innerHTML=t;board();
+ const done=frame<9?f[0]==10||f.length==2:f.length==3||(f.length==2&&f[0]+f[1]<10);
+ setTimeout(()=>{$('big').innerHTML='';
+  if(done){turn=(turn+1)%players.length;if(!turn)frame++;rack()}
+  else if(pins.every(p=>p.gone))rack();
+  else pins.forEach(p=>{p.vx=p.vy=0});
+  frame>9?over():ready()},2200);
+}
+function totals(P){const r=P.f.flat(),out=[];let i=0,s=0;
+ for(let f=0;f<10;f++){const a=r[i],b=r[i+1],c=r[i+2];
+  if(a==10){if(c==null)break;s+=10+b+c;i++}
+  else{if(b==null)break;if(a+b==10){if(c==null)break;s+=10+c}else s+=a+b;i+=2}
+  out.push(s)}
+ return out}
+function marks(f){return f.map((v,i)=>i&&f[i-1]<10&&f[i-1]+v==10?'／':v==10?'✕':v||'－').join(' ')}
+function board(){$('board').innerHTML='<table><tr><td></td>'+[...Array(10)].map((_,i)=>`<td>${i+1}</td>`).join('')+'</tr>'+players.map((P,i)=>{const t=totals(P);return`<tr class="${i==turn?'on':''}"><td rowspan=2>${P.name}</td>${P.f.map(f=>`<td>${marks(f)}</td>`).join('')}</tr><tr class="${i==turn?'on':''}">${P.f.map((_,k)=>`<td><b>${t[k]??''}</b></td>`).join('')}</tr>`}).join('')+'</table>'}
+function over(){state='menu';board();const r=players.map(P=>[totals(P)[9],P.name]).sort((a,b)=>b[0]-a[0]);
+ panel(`<h2>結果</h2>${r.map(x=>`<p>${x[1]}：${x[0]} 分</p>`).join('')}<button onclick="menu()">再玩一次</button>`)}
+
+function poly(pts,c){g.fillStyle=c;g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.fill()}
+function dot(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+function draw(){
+ const cam=Math.max(-90,Math.min(560,ball.y-130)),F=Math.min(W,600)*1.7,hz=H*.3;
+ const P=(x,y,z=0)=>{const s=F/Math.max(30,y-cam);return[W/2+x*s,hz+(30-z)*s*.9,s]};
+ const strip=(a,b,c)=>poly([P(a,cam+30),P(b,cam+30),P(b,790),P(a,790)],c);
+ g.fillStyle='#4a2a2c';g.fillRect(0,0,W,H);
+ for(const o of[-62,0,62]){strip(o-30,o+30,'#343640');strip(o-20.75,o+20.75,'#e79a43');
+  for(let i=-18;i<20;i+=4)strip(o+i,o+i+.3,'#c9772c')}
+ for(let i=-3;i<4;i++){const y=180-Math.abs(i)*12;if(y>cam+40)poly([P(i*5-1,y),P(i*5+1,y),P(i*5,y+12)],'#4a2a1c')}
+ const q=P(0,790,22);g.fillStyle='#15151c';g.fillRect(0,q[1]-12*q[2],W,30*q[2]);
+ g.fillStyle='#22c7a5';g.fillRect(W/2-26*q[2],q[1]-18*q[2],52*q[2],8*q[2]);
+ const drawBall=()=>{const[x,y,s]=P(ball.x,ball.y,R);dot(x,y,R*s,COL[turn])};
+ let drawn=state!='roll'&&state!='result';
+ for(const p of pins.filter(p=>!p.gone).sort((a,b)=>b.y-a.y)){
+  if(!drawn&&p.y<ball.y){drawBall();drawn=true}
+  const[x,y,s]=P(p.x,p.y);g.save();g.translate(x,y);if(p.down)g.rotate(p.vx<0?-1.4:1.4);
+  g.fillStyle='#fff';g.beginPath();g.ellipse(0,-5*s,2.4*s,5*s,0,0,7);g.fill();g.fillRect(-s,-13*s,2*s,5*s);dot(0,-13*s,1.5*s,'#fff');
+  g.fillStyle='#e0364f';g.fillRect(-1.1*s,-10.5*s,2.2*s,s);g.restore()}
+ if(!drawn)drawBall();
+ // 持球手臂：以肩膀為支點擺動，球上指孔依三軸姿勢旋轉
+ if(state=='calib'||state=='hold'){
+  const L=H*.27,sw=grip.swing,ro=grip.roll,sx=W/2+W*.2+pos*2,sy=H*.34;
+  const bx=sx-W*.08-Math.sin(ro)*30,by=sy+Math.cos(sw)*L,r=Math.min(W,H)*.09*(1-Math.sin(sw)*.35);
+  g.strokeStyle='#f0b58c';g.lineWidth=20;g.lineCap='round';g.beginPath();g.moveTo(sx,sy);g.lineTo(bx,by-r*.7);g.stroke();
+  dot(sx,sy,24,'#e86aa6');dot(bx,by,r,COL[turn]);
+  for(let[x,y,z]of[[-.25,.85,.3],[.25,.85,.3],[0,.55,.75]]){
+   [y,z]=[y*Math.cos(sw)-z*Math.sin(sw),y*Math.sin(sw)+z*Math.cos(sw)];
+   [x,y]=[x*Math.cos(ro)-y*Math.sin(ro),x*Math.sin(ro)+y*Math.cos(ro)];
+   const n=Math.hypot(x,y,z);if(z>0)dot(bx+x/n*r,by-y/n*r,r*.11,'#1d1020')}
+  dot(bx,by-r*.9,13,'#f0b58c');
+  g.fillStyle='#fff';g.textAlign='center';g.fillText(`手臂前後 ${(sw*57.3|0)}°　手腕左右 ${(ro*57.3|0)}°`,W/2,H*.27);
+ }
+ // 瓶位圖
+ for(const p of pins)dot(24+p.x*1.1,H*.17+(750-p.y)*1.1,5,p.gone?'#0006':'#fff');
+}
+function size(){W=innerWidth;H=innerHeight;const d=devicePixelRatio||1;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
+onresize=size;size();menu();
+(function loop(t){const dt=Math.min(.033,(t-last)/1000||0);last=t;if(state=='roll')for(let i=0;i<4&&state=='roll';i++)step(dt/4);draw();requestAnimationFrame(loop)})(0);
+</script>
+</html>
